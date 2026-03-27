@@ -1,0 +1,90 @@
+version: '3.9'
+
+services:
+
+  # ── PostgreSQL ────────────────────────────────────────────────────────────
+  db:
+    image: postgres:16-alpine
+    restart: always
+    environment:
+      POSTGRES_DB:       insaaf_db
+      POSTGRES_USER:     insaaf_user
+      POSTGRES_PASSWORD: insaaf_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U insaaf_user -d insaaf_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis ─────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    restart: always
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ── Django API + WebSocket (Daphne) ───────────────────────────────────────
+  api:
+    build: .
+    command: >
+      sh -c "python manage.py migrate &&
+             python manage.py collectstatic --noinput &&
+             daphne -b 0.0.0.0 -p 8000 insaaf_backend.asgi:application"
+    volumes:
+      - .:/app
+      - media_files:/app/media
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      DB_HOST:    db
+      REDIS_URL:  redis://redis:6379/0
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ── Celery Worker ─────────────────────────────────────────────────────────
+  celery_worker:
+    build: .
+    command: celery -A insaaf_backend worker -l info -c 4 -Q default
+    volumes:
+      - .:/app
+    env_file:
+      - .env
+    environment:
+      DB_HOST:   db
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      - api
+      - redis
+
+  # ── Celery Beat (scheduled tasks) ─────────────────────────────────────────
+  celery_beat:
+    build: .
+    command: celery -A insaaf_backend beat -l info --scheduler django_celery_beat.schedulers:DatabaseScheduler
+    volumes:
+      - .:/app
+    env_file:
+      - .env
+    environment:
+      DB_HOST:   db
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      - api
+      - redis
+
+volumes:
+  postgres_data:
+  media_files:
